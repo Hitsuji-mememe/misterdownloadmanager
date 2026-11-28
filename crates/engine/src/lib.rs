@@ -17,6 +17,7 @@ pub mod naming;
 pub mod net;
 pub mod pac;
 pub mod planner;
+pub mod probe;
 pub mod remotezip;
 pub mod repair;
 pub mod server;

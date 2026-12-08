@@ -89,7 +89,7 @@ More connections aren't always faster: many servers and lines give the same spee
 - A number that only climbed to your setting isn't kept: it would hold the server back if you later allowed more. Your number and your exceptions always stay the most a download uses; a site with its own number (an exception or a site rule) is left as you set it.
 - Nothing is measured where the speed wouldn't be the server's: under a speed limit, through a debrid service, for a download a web page's form started, while another download is running, or when a stopped download resumes. Small files aren't measured either.
 - A server that starts refusing connections forgets what was learned for it, and every learned number is measured again after a week.
-- What MDM learns is kept in a small file of its own in its data folder, `hosts.json` (the 500 servers used last), never in the settings file or the settings export: it belongs to this computer and its line. Turning the option off forgets it.
+- What MDM learns is kept in a small file of its own in its data folder, `hosts.json` (the 500 servers used last), never in the settings file or the settings export: it belongs to this computer and its line. Turning the option off forgets it and deletes the file, and a download already under way records nothing more.
 
 ## Site rules
 

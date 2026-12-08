@@ -6177,6 +6177,8 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     // No more connections than the host is known to allow, nor (with the learning on) than
     // the best count learned for it: never more than the download's own number.
     let host = crate::hosts::key_for(&ctx.target().url);
+    // The server as the event log names it: the host alone on its scheme's usual port.
+    let shown = crate::hosts::shown(&host);
     let limits = ctx.opts.host_limits.clone();
     // The learning (#1240, part 1): Options → Connection's switch, never through a debrid
     // service (its link's speed is the service's, and its own cap rules the count).
@@ -6192,10 +6194,10 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     let wanted = ctx.opts.connections();
     if let Some(cap) = learned_cap.filter(|c| *c < wanted) {
         ctx.shared
-            .event(format!("{host} allows {cap} connection(s) (learned)"));
+            .event(format!("{shown} allows {cap} connection(s) (learned)"));
     } else if let Some(opt) = learned_opt.filter(|c| *c < wanted) {
         ctx.shared.event(format!(
-            "{host} is fastest at {opt} connection(s) (learned)"
+            "{shown} is fastest at {opt} connection(s) (learned)"
         ));
     }
     let max = limits
@@ -6247,7 +6249,7 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
         step_gen = ctx.target().generation;
         _step_slot = Some(crate::stepping::StepSlot::new(l.clone(), host.clone()));
         ctx.shared
-            .event(format!("{host}: learning its best number of connections"));
+            .event(format!("{shown}: learning its best number of connections"));
     }
     // How many connections may be open now: the ceiling, or the stepping's allowance.
     let mut target = ctl.as_ref().map_or(max, |p| p.allowed());
@@ -6289,7 +6291,7 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
                 held = false;
                 if ctx.browser.is_some() && next_id < target && ctl.is_none() {
                     ctx.shared.event(format!(
-                        "{host} takes ranges on the browser-like connection: {target} connections"
+                        "{shown} takes ranges on the browser-like connection: {target} connections"
                     ));
                 }
                 while next_id < target {
@@ -6310,6 +6312,23 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
                 {
                     p.void();
                     ctl = None;
+                    // The download goes back to its own number, as without the learning (a
+                    // refusal cap learned meanwhile still bounds it). A server that ignores
+                    // ranges stays on its one stream.
+                    if ctx.ranges.load(Ordering::SeqCst) != RANGES_NO {
+                        target = limits
+                            .as_ref()
+                            .map_or(max, |h| h.limit_for(&host, max, false));
+                        if next_id < target {
+                            ctx.shared.event(format!(
+                                "{shown}: the learning stopped; {target} connections"
+                            ));
+                        }
+                        while next_id < target {
+                            set.spawn(worker(ctx.clone(), next_id, None));
+                            next_id += 1;
+                        }
+                    }
                     continue;
                 }
                 let now = std::time::Instant::now();
@@ -6333,7 +6352,7 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
                 {
                     target = n;
                     ctx.shared
-                        .event(format!("{host}: trying {n} connections"));
+                        .event(format!("{shown}: trying {n} connections"));
                     while next_id < target {
                         set.spawn(worker(ctx.clone(), next_id, None));
                         next_id += 1;
@@ -6344,7 +6363,7 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
                 {
                     l.record_optimal(&host, opt);
                     ctx.shared.event(format!(
-                        "{host} is fastest at {opt} connection(s) (measured)"
+                        "{shown} is fastest at {opt} connection(s) (measured)"
                     ));
                 }
                 continue;
@@ -6396,7 +6415,7 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     {
         l.record_optimal(&host, opt);
         ctx.shared.event(format!(
-            "{host} is fastest at {opt} connection(s) (measured)"
+            "{shown} is fastest at {opt} connection(s) (measured)"
         ));
     }
     mirror_summary(&ctx);
@@ -6593,6 +6612,8 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                     if let Some(cap) = limits.refused(&host, receiving as u32)
                         && working as u32 >= cap
                     {
+                        // Named as a person reads it, in the log and the connections table.
+                        let host = crate::hosts::shown(&host);
                         ctx.shared.event(format!(
                             "Connection {}: {host} allows {cap} connection(s) (learned)",
                             id + 1

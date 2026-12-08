@@ -20,12 +20,15 @@
 //!   export, whose values are this computer's and line's), the newest [`KEEP`] hosts, each
 //!   forgotten after [`OPTIMAL_DECAY`].
 //!
-//! Both are keyed by host and port ([`key_for`]).
+//!   With the switch off, nothing is recorded or written, by a download already running too,
+//!   and the file is deleted ([`HostLimits::set_learning`]).
+//!
+//! Both are keyed by host and port ([`key_for`]); [`shown`] is how a person reads a key.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -82,6 +85,9 @@ const NEEDED: u32 = 2;
 const SWEEP_AT: usize = 1024;
 /// The most hosts `hosts.json` keeps: the newest.
 pub const KEEP: usize = 500;
+/// How far ahead of the clock a date read from `hosts.json` may be: one further ahead was
+/// written before the clock went back, and would outlive [`OPTIMAL_DECAY`] and rank newest.
+const FUTURE_SLACK: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Default)]
 pub struct HostLimits {
@@ -94,13 +100,17 @@ pub struct HostLimits {
     running: AtomicUsize,
     /// `hosts.json`, where best counts are kept between runs; None: memory only.
     file: Option<PathBuf>,
-    /// Held while the file is written, so writes never interleave.
+    /// Held while the file is written or deleted, so those never interleave.
     saving: Mutex<()>,
+    /// Options → Connection's switch is off: nothing is recorded or written any more, also by
+    /// a download that started with it on ([`HostLimits::set_learning`]).
+    learning_off: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Learned {
     cap: u32,
+    /// Refusals counted (the cap applies from `NEEDED`); 0: only `most` is known.
     seen: u32,
     /// When the refusal cap or `most` was last seen (their `DECAY` clock).
     at: Instant,
@@ -206,8 +216,18 @@ impl Drop for Running {
 
 impl HostLimits {
     /// A table that keeps its best counts in `file` (`hosts.json` in the data folder), with
-    /// what the file already holds. A missing or unreadable file starts empty.
-    pub fn open(file: PathBuf) -> Self {
+    /// what the file already holds. A missing or unreadable file starts empty. With the
+    /// learning off (`learning`), nothing is read and a file left from before is deleted:
+    /// nothing learned is kept while the switch is off.
+    pub fn open(file: PathBuf, learning: bool) -> Self {
+        if !learning {
+            let _ = std::fs::remove_file(&file);
+            return HostLimits {
+                file: Some(file),
+                learning_off: AtomicBool::new(true),
+                ..HostLimits::default()
+            };
+        }
         let now = Instant::now();
         let wall = wall_now();
         let saved: Saved = std::fs::read(&file)
@@ -220,7 +240,8 @@ impl HostLimits {
                 key,
                 Learned {
                     optimal: Some(s.best.max(1)),
-                    optimal_seen: s.seen,
+                    // More than confirmed says nothing more (and a huge one can't overflow).
+                    optimal_seen: s.seen.min(NEEDED),
                     optimal_at: s.at,
                     ..Learned::empty(now)
                 },
@@ -240,6 +261,11 @@ impl HostLimits {
         };
         // The lock first, then the snapshot: a later write always carries the later state.
         let _writing = self.saving.lock().unwrap();
+        // The switch went off: the file is deleted (`set_learning`), never written again. Read
+        // under the lock, so a deletion can't come between this check and the write.
+        if self.learning_off.load(Ordering::SeqCst) {
+            return;
+        }
         let wall = wall_now();
         let all: HashMap<String, SavedBest> = self
             .hosts
@@ -270,24 +296,40 @@ impl HostLimits {
         }
     }
 
-    /// Forget every best count (the switch was turned off), on disk too. The file is written
-    /// on a thread of its own (returned, for tests): this is called from the window's.
-    pub fn forget_optima(self: &Arc<Self>) -> Option<std::thread::JoinHandle<()>> {
-        let mut changed = false;
+    /// Options → Connection's switch. Turned off, every best count is forgotten and nothing is
+    /// recorded or written any more, by a download that started with it on too; the file is
+    /// deleted, on a thread of its own (returned, for tests): this is called from the window's.
+    /// Refusal caps are not the switch's: they stay, in memory only, as without it.
+    pub fn set_learning(self: &Arc<Self>, on: bool) -> Option<std::thread::JoinHandle<()>> {
+        if on {
+            self.learning_off.store(false, Ordering::SeqCst);
+            return None;
+        }
         {
             let wall = wall_now();
             let now = Instant::now();
             let mut hosts = self.hosts.lock().unwrap();
+            // Under the table's lock: a `record_optimal` came before (and is cleared here) or
+            // sees the switch off.
+            self.learning_off.store(true, Ordering::SeqCst);
             for l in hosts.values_mut() {
-                changed |= l.optimal.is_some();
                 l.clear_optimal();
             }
             hosts.retain(|_, l| !l.dead(now, wall));
         }
-        (changed && self.file.is_some()).then(|| {
-            let me = self.clone();
-            std::thread::spawn(move || me.save())
-        })
+        let file = self.file.clone()?;
+        let me = self.clone();
+        Some(std::thread::spawn(move || {
+            // After any write under way (`save`), which then finds the switch off.
+            let _writing = me.saving.lock().unwrap();
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(file.with_extension("json.tmp"));
+        }))
+    }
+
+    /// Options → Connection's switch is on for this table (`set_learning`).
+    pub fn learning(&self) -> bool {
+        !self.learning_off.load(Ordering::SeqCst)
     }
 
     /// Count a download running its connections until the guard drops.
@@ -345,19 +387,25 @@ impl HostLimits {
     /// a step from it didn't pay, below the download's ceiling). Never above a refusal cap the
     /// host is known by. The same value again confirms it; another replaces it and starts its
     /// confirmation over, so one contradicting measurement takes an applied value back out.
+    ///
+    /// With the switch off ([`HostLimits::set_learning`]) nothing is recorded: a download that
+    /// started with it on still measures, and its result goes nowhere.
     pub fn record_optimal(&self, host: &str, optimal: u32) {
         let optimal = optimal.max(1);
         {
             let now = Instant::now();
             let wall = wall_now();
             let mut hosts = self.hosts.lock().unwrap();
+            if self.learning_off.load(Ordering::SeqCst) {
+                return;
+            }
             Self::sweep_dead(&mut hosts, now, wall);
             let l = hosts
                 .entry(host.to_owned())
                 .or_insert_with(|| Learned::empty(now));
             let value = l.applied_cap(now).map_or(optimal, |cap| optimal.min(cap));
             if l.live_optimal(wall) == Some(value) {
-                l.optimal_seen += 1;
+                l.optimal_seen = l.optimal_seen.saturating_add(1);
             } else {
                 l.optimal = Some(value);
                 l.optimal_seen = 1;
@@ -414,7 +462,7 @@ impl HostLimits {
             }
             // Never below the most seen receiving at once (#2795).
             l.cap = l.cap.max(working).max(l.most);
-            l.seen += 1;
+            l.seen = l.seen.saturating_add(1);
             l.at = now;
             let cleared = l.optimal.is_some();
             l.clear_optimal();
@@ -475,12 +523,16 @@ impl HostLimits {
     }
 }
 
-/// The live ones of `all`, the newest `KEEP`.
+/// The live ones of `all`, the newest `KEEP`. One dated ahead of the clock by more than
+/// `FUTURE_SLACK` (written before the clock went back) is dropped.
 fn newest(all: HashMap<String, SavedBest>, wall: u64) -> impl Iterator<Item = (String, SavedBest)> {
     let mut v: Vec<(String, SavedBest)> = all
         .into_iter()
         .filter(|(k, s)| {
-            !k.is_empty() && s.best >= 1 && wall.saturating_sub(s.at) < OPTIMAL_DECAY.as_secs()
+            !k.is_empty()
+                && s.best >= 1
+                && s.at <= wall.saturating_add(FUTURE_SLACK)
+                && wall.saturating_sub(s.at) < OPTIMAL_DECAY.as_secs()
         })
         .collect();
     v.sort_by(|a, b| b.1.at.cmp(&a.1.at).then_with(|| a.0.cmp(&b.0)));
@@ -656,14 +708,14 @@ mod tests {
     fn best_counts_are_kept_in_their_file_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hosts.json");
-        let h = HostLimits::open(file.clone());
+        let h = HostLimits::open(file.clone(), true);
         h.record_optimal("a.org:443", 4);
         h.record_optimal("a.org:443", 4);
         h.record_optimal("b.org:80", 2);
         // Refusal caps are never written: they last minutes.
         h.refused("c.org:80", 2);
         h.refused("c.org:80", 2);
-        let again = HostLimits::open(file.clone());
+        let again = HostLimits::open(file.clone(), true);
         assert_eq!(again.optimal("a.org:443"), Some(4), "confirmed, still");
         assert_eq!(again.recorded_optimal("b.org:80"), Some(2));
         assert_eq!(again.optimal("b.org:80"), None, "still one measurement");
@@ -671,7 +723,7 @@ mod tests {
         // A refusal clears it on disk too.
         again.refused("a.org:443", 2);
         assert_eq!(
-            HostLimits::open(file.clone()).recorded_optimal("a.org:443"),
+            HostLimits::open(file.clone(), true).recorded_optimal("a.org:443"),
             None
         );
         let text = std::fs::read_to_string(&file).unwrap();
@@ -704,29 +756,124 @@ mod tests {
             },
         );
         std::fs::write(&file, serde_json::to_vec(&Saved { hosts }).unwrap()).unwrap();
-        let h = HostLimits::open(file.clone());
+        let h = HostLimits::open(file.clone(), true);
         assert_eq!(h.hosts.lock().unwrap().len(), KEEP);
         assert_eq!(h.optimal("h0.org:443"), Some(2), "the newest stay");
         assert_eq!(h.optimal(&format!("h{}.org:443", KEEP + 10)), None);
         assert_eq!(h.optimal("old.org:443"), None, "a week old: dropped");
         // A broken file is no reason not to start.
         std::fs::write(&file, b"{not json").unwrap();
-        assert!(HostLimits::open(file).learned(true).is_empty());
+        assert!(HostLimits::open(file, true).learned(true).is_empty());
+    }
+
+    /// A huge `seen` or a date ahead of the clock (the file edited by hand, or written before
+    /// the clock went back) neither panics nor outlives a week as "newest".
+    #[test]
+    fn the_file_cant_hold_a_count_past_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hosts.json");
+        let wall = wall_now();
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "many.org:443".to_owned(),
+            SavedBest {
+                best: 3,
+                seen: u32::MAX,
+                at: wall,
+            },
+        );
+        hosts.insert(
+            "ahead.org:443".to_owned(),
+            SavedBest {
+                best: 2,
+                seen: 2,
+                at: wall + 30 * 24 * 60 * 60,
+            },
+        );
+        hosts.insert(
+            "slightly-ahead.org:443".to_owned(),
+            SavedBest {
+                best: 2,
+                seen: 2,
+                at: wall + 60,
+            },
+        );
+        std::fs::write(&file, serde_json::to_vec(&Saved { hosts }).unwrap()).unwrap();
+        let h = HostLimits::open(file, true);
+        assert_eq!(
+            h.optimal("ahead.org:443"),
+            None,
+            "dated a month ahead: dropped"
+        );
+        assert_eq!(
+            h.optimal("slightly-ahead.org:443"),
+            Some(2),
+            "a minute ahead: a clock's small correction"
+        );
+        assert_eq!(h.optimal("many.org:443"), Some(3));
+        // The next agreeing measurement counts on without overflowing.
+        h.record_optimal("many.org:443", 3);
+        h.record_optimal("many.org:443", 3);
+        assert_eq!(h.optimal("many.org:443"), Some(3));
+        let mut table = h.hosts.lock().unwrap();
+        let l = table.get_mut("many.org:443").unwrap();
+        l.optimal_seen = u32::MAX;
+        drop(table);
+        h.record_optimal("many.org:443", 3);
+        assert_eq!(h.optimal("many.org:443"), Some(3));
     }
 
     #[test]
-    fn forgetting_clears_memory_and_file() {
+    fn turned_off_it_forgets_deletes_the_file_and_records_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hosts.json");
-        let h = Arc::new(HostLimits::open(file.clone()));
+        let h = Arc::new(HostLimits::open(file.clone(), true));
+        assert!(h.learning());
         h.record_optimal("a.org:443", 4);
         h.record_optimal("a.org:443", 4);
-        let writing = h.forget_optima().expect("something to forget");
+        assert!(file.exists());
+        h.set_learning(false)
+            .expect("a file to delete")
+            .join()
+            .unwrap();
+        assert!(!h.learning());
         assert_eq!(h.recorded_optimal("a.org:443"), None);
-        writing.join().unwrap();
-        assert!(HostLimits::open(file).learned(true).is_empty());
-        // Nothing left to forget: nothing written.
-        assert!(h.forget_optima().is_none());
+        assert!(!file.exists(), "deleted, not written empty");
+        // A download that started with the switch on measures on: nothing is recorded, in
+        // memory or on disk, and a refusal (which clears a best count) writes nothing either.
+        h.record_optimal("a.org:443", 4);
+        h.record_optimal("b.org:443", 2);
+        assert_eq!(h.recorded_optimal("a.org:443"), None);
+        assert_eq!(h.recorded_optimal("b.org:443"), None);
+        h.refused("a.org:443", 2);
+        assert!(!file.exists());
+        // Refusal caps are not the switch's: they are learned as without it.
+        assert_eq!(h.refused("a.org:443", 2), Some(2));
+        // On again: learned and kept again.
+        assert!(h.set_learning(true).is_none());
+        h.record_optimal("c.org:443", 3);
+        assert!(file.exists());
+        assert_eq!(
+            HostLimits::open(file.clone(), true).recorded_optimal("c.org:443"),
+            Some(3)
+        );
+    }
+
+    /// Started with the switch off: nothing is read, and a file left from before goes.
+    #[test]
+    fn opened_with_the_switch_off_it_keeps_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hosts.json");
+        let h = HostLimits::open(file.clone(), true);
+        h.record_optimal("a.org:443", 4);
+        h.record_optimal("a.org:443", 4);
+        drop(h);
+        assert!(file.exists());
+        let h = HostLimits::open(file.clone(), false);
+        assert!(!file.exists());
+        assert_eq!(h.recorded_optimal("a.org:443"), None);
+        h.record_optimal("a.org:443", 4);
+        assert!(!file.exists());
     }
 
     #[test]

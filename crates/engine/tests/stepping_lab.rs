@@ -44,13 +44,44 @@ async fn run(
     size: u64,
     opts: Options,
 ) -> mdm_engine::Snapshot {
+    let (dl, _dir) = start(s, path, opts);
+    finish(dl, seed, size).await
+}
+
+/// Start downloading `path` from `s` into a folder of its own (kept while the guard lives).
+fn start(s: &LabServer, path: &str, opts: Options) -> (Download, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let req = Request {
         url: s.url(path).parse().unwrap(),
         headers: Default::default(),
         dest: Destination::Dir(dir.path().to_owned()),
     };
-    let dl = Download::start(req, opts);
+    (Download::start(req, opts), dir)
+}
+
+/// Wait until `dl`'s events say `part` (before it ends).
+async fn wait_for(dl: &Download, part: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let snap = dl.snapshot();
+        if said(&snap, part) {
+            return;
+        }
+        assert!(
+            !matches!(
+                snap.state,
+                mdm_engine::download::State::Done | mdm_engine::download::State::Failed
+            ),
+            "ended before saying {part:?}: {:?}",
+            snap.events
+        );
+        assert!(std::time::Instant::now() < deadline, "never said {part:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait for `dl` to end: its last snapshot, after checking every byte.
+async fn finish(dl: Download, seed: u64, size: u64) -> mdm_engine::Snapshot {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let snap = loop {
         let snap = dl.snapshot();
@@ -211,7 +242,7 @@ async fn a_measured_count_is_kept_on_disk_and_applied() {
     let s = server("rate=512K&link_rate=1M").await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("hosts.json");
-    let limits = Arc::new(HostLimits::open(file.clone()));
+    let limits = Arc::new(HostLimits::open(file.clone(), true));
     let snap = run(
         &s,
         "/gen/24M/a.bin?seed=65",
@@ -226,12 +257,12 @@ async fn a_measured_count_is_kept_on_disk_and_applied() {
         .unwrap_or_else(|| panic!("a best count below 8 was measured: {:?}", snap.events));
     assert!(best < 8, "measured {best}");
     // A restart: the file holds it, not yet confirmed.
-    let reopened = HostLimits::open(file.clone());
+    let reopened = HostLimits::open(file.clone(), true);
     assert_eq!(reopened.recorded_optimal(&key(&s)), Some(best));
     assert_eq!(reopened.optimal(&key(&s)), None);
     // A second, agreeing measurement confirms it; after another restart it applies.
     reopened.record_optimal(&key(&s), best);
-    let limits = Arc::new(HostLimits::open(file));
+    let limits = Arc::new(HostLimits::open(file, true));
     assert_eq!(limits.optimal(&key(&s)), Some(best));
     let snap = run(
         &s,
@@ -248,4 +279,63 @@ async fn a_measured_count_is_kept_on_disk_and_applied() {
         "opened {} of {best}",
         opened(&snap)
     );
+}
+
+/// A stepping stopped because another download started (they would share the line): the first
+/// download goes back to the user's number, as it would without the learning, instead of
+/// staying on the stepping's 2 for the rest of its life.
+#[tokio::test]
+async fn a_stopped_stepping_returns_to_the_full_count() {
+    let s = server("rate=1M").await;
+    let other = server("rate=1M").await;
+    let limits = Arc::new(HostLimits::default());
+    let (dl, _dir) = start(&s, "/gen/32M/first.bin?seed=68", opts(&limits, 8, true));
+    wait_for(&dl, "learning its best").await;
+    // A second download, from another server, while the first steps.
+    let (second, _second_dir) = start(
+        &other,
+        "/gen/16M/second.bin?seed=69",
+        opts(&limits, 8, true),
+    );
+    let snap = finish(dl, 68, 32 << 20).await;
+    finish(second, 69, 16 << 20).await;
+    assert!(said(&snap, "the learning stopped"), "{:?}", snap.events);
+    assert!(
+        opened(&snap) >= 8,
+        "back to the user's 8: opened {} ({:?})",
+        opened(&snap),
+        snap.events
+    );
+    assert_eq!(
+        limits.recorded_optimal(&key(&s)),
+        None,
+        "a voided stepping records nothing"
+    );
+}
+
+/// The switch turned off while a download steps: that download goes on, but what it measures
+/// is recorded nowhere, and `hosts.json` is deleted, not written again.
+#[tokio::test]
+async fn turned_off_mid_download_nothing_is_kept() {
+    let s = server("rate=512K&link_rate=1M").await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hosts.json");
+    let limits = Arc::new(HostLimits::open(file.clone(), true));
+    // Something learned before, so the file is there to delete.
+    limits.record_optimal("before.example:443", 3);
+    assert!(file.exists());
+    let (dl, _dl_dir) = start(&s, "/gen/24M/off-mid.bin?seed=70", opts(&limits, 8, true));
+    wait_for(&dl, "learning its best").await;
+    limits
+        .set_learning(false)
+        .expect("the file is deleted")
+        .join()
+        .unwrap();
+    assert!(!file.exists());
+    let snap = finish(dl, 70, 24 << 20).await;
+    assert!(said(&snap, "learning its best"), "{:?}", snap.events);
+    assert!(!file.exists(), "written again: {:?}", snap.events);
+    assert!(!dir.path().join("hosts.json.tmp").exists());
+    assert_eq!(limits.recorded_optimal(&key(&s)), None);
+    assert_eq!(limits.recorded_optimal("before.example:443"), None);
 }

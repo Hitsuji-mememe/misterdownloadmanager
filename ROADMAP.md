@@ -592,6 +592,9 @@ Everything below ships together, in version 0.6.0, the next release.
   kept in its own small file in the data folder (thanks to
   [@Hitsuji-mememe](https://github.com/Hitsuji-mememe) and [@arifrhm](https://github.com/arifrhm))
   ([#1240](https://github.com/anefzaoui/misterdownloadmanager/issues/1240))
+- ✅ Tests: the engine's memory test checks the memory held for the disk while the disk holds
+  the writes, and the whole download against the larger budget a flush of its own may use, so
+  a slower machine whose flush runs during the download no longer fails it
 - ✅ Tests: four app tests that failed now and then on a busy computer no longer depend on its
   speed. The list of thousands of downloads and the torrent of 1,500 files already there count
   the work they bound (processor time, paths resolved) instead of timing it; the video look-up's

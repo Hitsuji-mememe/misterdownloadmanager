@@ -6,6 +6,12 @@
 //!   host that allows 2: benchmark 2026-10-30). After two such observations the cap applies, to
 //!   this download and to later ones, instead of every extra connection using up its retries
 //!   (wasted time, and a risk of being banned). Forgotten after [`DECAY`], in memory only.
+//!
+//!   The most connections seen receiving at once is kept from before the first refusal too,
+//!   as the floor of every refusal's count: a connection whose answer the server holds back
+//!   before its first byte isn't receiving, so two refusals then counted 1 on a host that had
+//!   let 2 receive, and the cap of 1 retired the second connection for good (found by
+//!   @Hitsuji-mememe in #2590).
 //! - **Best counts** (#1240, part 1, only while Options → Connection's "Learn the best number
 //!   of connections for each server" is on): the connection count a host measured best at
 //!   (`crate::stepping`). One applies only after two agreeing measurements, never above the
@@ -96,8 +102,11 @@ pub struct HostLimits {
 struct Learned {
     cap: u32,
     seen: u32,
-    /// When the refusal cap was last seen (its `DECAY` clock).
+    /// When the refusal cap or `most` was last seen (their `DECAY` clock).
     at: Instant,
+    /// The most connections seen receiving at once: the host allows at least these (the floor
+    /// of a refusal's count).
+    most: u32,
     /// The connection count measured best (#1240, part 1).
     optimal: Option<u32>,
     /// Agreeing measurements of `optimal`: it applies from `NEEDED` on.
@@ -113,14 +122,26 @@ impl Learned {
             cap: 0,
             seen: 0,
             at: now,
+            most: 0,
             optimal: None,
             optimal_seen: 0,
             optimal_at: 0,
         }
     }
 
+    /// The refusal half lives: a refusal counted, or connections seen receiving (`most`, kept
+    /// as the floor of the refusals to come), within `DECAY`. Without `most` here an entry
+    /// holding only it would be dead, and the next lookup would drop the floor before the
+    /// refusals came.
     fn cap_live(&self, now: Instant) -> bool {
-        self.seen > 0 && now.duration_since(self.at) < DECAY
+        (self.seen > 0 || self.most > 0) && now.duration_since(self.at) < DECAY
+    }
+
+    /// Start the refusal half over (its `DECAY` passed); a best count keeps its own clock.
+    fn reset_cap(&mut self) {
+        self.cap = 0;
+        self.seen = 0;
+        self.most = 0;
     }
 
     fn optimal_live(&self, wall: u64) -> bool {
@@ -389,10 +410,10 @@ impl HostLimits {
                 .or_insert_with(|| Learned::empty(now));
             if !l.cap_live(now) {
                 // The cap half starts over on its own clock.
-                l.cap = working;
-                l.seen = 0;
+                l.reset_cap();
             }
-            l.cap = l.cap.max(working);
+            // Never below the most seen receiving at once (#2795).
+            l.cap = l.cap.max(working).max(l.most);
             l.seen += 1;
             l.at = now;
             let cleared = l.optimal.is_some();
@@ -405,17 +426,27 @@ impl HostLimits {
         cap
     }
 
-    /// `working` connections to `host` are receiving data at once: a learned cap below that
-    /// was too low (refusals can arrive before an accepted connection's first byte) — raise it.
-    /// (It never raises a best count: that is a speed measurement, not a refusal's.)
+    /// `working` connections to `host` are receiving data at once: the host allows at least
+    /// these. Kept before any refusal too, as the floor of the refusals to come; a learned cap
+    /// below it was too low (refusals can arrive before an accepted connection's first byte) —
+    /// raised. (It never raises a best count: that is a speed measurement, not a refusal's.)
     pub fn working(&self, host: &str, working: u32) {
+        let now = Instant::now();
+        let wall = wall_now();
         let mut hosts = self.hosts.lock().unwrap();
-        if let Some(l) = hosts.get_mut(host)
-            && l.seen > 0
-            && working > l.cap
-        {
-            l.cap = working;
+        // It adds an entry for every host that receives: the table is swept here too.
+        Self::sweep_dead(&mut hosts, now, wall);
+        let l = hosts
+            .entry(host.to_owned())
+            .or_insert_with(|| Learned::empty(now));
+        if !l.cap_live(now) {
+            l.reset_cap();
         }
+        if working > l.most {
+            l.most = working;
+            l.at = now;
+        }
+        l.cap = l.cap.max(working);
     }
 
     /// Everything learned that applies, for display: (key, limit), the refusal cap, and with
@@ -554,6 +585,7 @@ mod tests {
             cap: 4,
             seen: 2,
             at: now,
+            most: 0,
             optimal: Some(4),
             optimal_seen: 2,
             optimal_at: wall,
@@ -752,5 +784,26 @@ mod tests {
                 .port_or_known_default(),
             Some(8080)
         );
+    }
+
+    /// Found by @Hitsuji-mememe (#2590): two connections received at once before anything was
+    /// refused; then the first one's answer was held back before its first byte (it reconnected
+    /// from a stalled path), so the two refusals that followed each saw one connection
+    /// receiving. The host allows 2, and 2 is what it is learned to allow.
+    #[test]
+    fn two_seen_receiving_before_the_first_refusal_stay_the_floor() {
+        let h = HostLimits::default();
+        h.working("x.org", 1);
+        h.working("x.org", 2);
+        assert_eq!(h.cap("x.org"), None, "nothing refused yet: no cap");
+        assert_eq!(h.learned(false), vec![]);
+        // One connection parked, the other receiving: the refusals each count 1.
+        assert_eq!(h.refused("x.org", 1), None);
+        assert_eq!(h.refused("x.org", 1), Some(2));
+        assert_eq!(h.cap("x.org"), Some(2));
+        // A host never seen receiving more than one is still learned as 1.
+        h.working("y.org", 1);
+        h.refused("y.org", 1);
+        assert_eq!(h.refused("y.org", 1), Some(1));
     }
 }

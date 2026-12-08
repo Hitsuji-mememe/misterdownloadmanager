@@ -76,6 +76,7 @@ async fn wait_for(dl: &Download, part: &str) {
             snap.events
         );
         assert!(std::time::Instant::now() < deadline, "never said {part:?}");
+        // sleep-ok: a pause between polls of the snapshot, bounded by the deadline above
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
@@ -92,6 +93,7 @@ async fn finish(dl: Download, seed: u64, size: u64) -> mdm_engine::Snapshot {
             break snap;
         }
         assert!(std::time::Instant::now() < deadline, "never ended");
+        // sleep-ok: a pause between polls of the snapshot, bounded by the deadline above
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     let out = dl.wait().await.expect("download succeeds");

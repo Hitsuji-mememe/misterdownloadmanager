@@ -675,6 +675,7 @@ async fn learning_the_best_count_never_steps_a_form() {
             break snap;
         }
         assert!(std::time::Instant::now() < deadline, "never ended");
+        // sleep-ok: a pause between polls of the snapshot, bounded by the deadline above
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let out = dl.wait().await.expect("download succeeds");
